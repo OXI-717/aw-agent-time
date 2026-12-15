@@ -591,3 +591,39 @@ def test_subagent_parent_from_indexed_session_metadata(tmp_path, monkeypatch):
                     {"source": {"subagent": {"thread_spawn": {"parent_thread_id": "parent"}}}}):
         path.write_text(json.dumps({"type": "session_meta", "payload": payload}) + "\n")
         assert event()["parent_thread_id"] == "parent"
+
+
+def test_inherited_turn_only_deduplicates_verified_original_before_day_clipping(tmp_path):
+    db = tmp_path / "turns.sqlite"
+    midnight = DAY.timestamp()
+    with bb_turns._connect(db) as con:
+        def add(thread, created, session="session", start=-60, key="turn", provider="codex"):
+            con.execute(
+                "INSERT INTO bb_threads(thread_id, created_at_ms, provider_id) VALUES (?, ?, ?)",
+                (thread, int((midnight + created) * 1000), provider),
+            )
+            con.execute(
+                "INSERT INTO bb_turns(thread_id, turn_key, start_seq, start_ts, end_ts, status, "
+                "provider_thread_id) VALUES (?, ?, 1, ?, ?, 'completed', ?)",
+                (thread, key, midnight + start, midnight + 60, session),
+            )
+
+        # A later thread can replay history before its own creation. Insert it first.
+        add("copy", 120)
+        add("original", -120)
+        add("parallel", -90)
+        add("different-start", 120, start=-30)
+        add("different-session", 120, session="elsewhere")
+        add("different-engine", 120, provider="other")
+        add("different-turn", 120, key="other-turn")
+        add("no-session", 120, session="")
+        add("no-session-original", -120, session="")
+        add("sequence-only", 120, key="seq:1")
+        add("sequence-only-original", -120, key="seq:1")
+
+    events = bb_turns.events_for_day(DAY, sync=False, db_path=db)
+    assert {e["data"]["task_id"] for e in events} == {
+        "original", "parallel", "different-start", "different-session", "different-engine",
+        "different-turn", "no-session", "no-session-original", "sequence-only", "sequence-only-original",
+    }
+    assert all(e["duration"] == 60 for e in events)

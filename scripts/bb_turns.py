@@ -844,11 +844,11 @@ def events_for_day(
             "       t.provider_thread_id, "
             "       th.resolved_project, th.raw_project, th.project_name, "
             "       th.provider_id, th.host_name, th.host_id, th.parent_thread_id, "
-            "       th.environment_path "
+            "       th.environment_path, th.created_at_ms, t.closed "
             "FROM bb_turns t "
             "JOIN bb_threads th ON th.thread_id = t.thread_id "
             "WHERE t.end_ts > ? AND t.start_ts < ? "
-            "ORDER BY t.start_ts ASC",
+            "ORDER BY t.start_ts, th.created_at_ms, t.thread_id",
             (start.timestamp(), end.timestamp()),
         ).fetchall()
     finally:
@@ -857,11 +857,21 @@ def events_for_day(
     day_start_ts = start.timestamp()
     day_end_ts = end.timestamp()
     out: list[dict] = []
+    originals = set()
     for (
         thread_id, turn_key, s_ts, e_ts, status, provider_thread_id,
         resolved_project, raw_project, project_name,
-        provider_id, host_name, host_id, parent_thread_id, env_path,
+        provider_id, host_name, host_id, parent_thread_id, env_path, created_ms, closed,
     ) in rows:
+        # A new thread can inherit completed turns from an older thread. At equal
+        # start times we visit older threads first. Match the uncut interval so
+        # unrelated spans clipped at midnight cannot look identical.
+        if closed and created_ms and provider_id and provider_thread_id and not turn_key.startswith("seq:"):
+            identity = (provider_id, provider_thread_id, turn_key, s_ts, e_ts, status)
+            if created_ms / 1000 <= s_ts:
+                originals.add(identity)
+            elif created_ms / 1000 > e_ts and identity in originals:
+                continue
         clip_a = max(float(s_ts), day_start_ts)
         clip_b = min(float(e_ts), day_end_ts)
         dur = clip_b - clip_a

@@ -1,6 +1,6 @@
 #!/bin/bash
 # fast_tick.sh — minimal-cost 5-minute pipeline.
-# Order: update SQLite index (incremental, ~0.3s) → refresh today's oxi-states (~0.4s)
+# Order: update SQLite index (incremental, ~0.3s) → refresh today's configured states (~0.4s)
 set -e
 
 PY="${PYTHON:-python3}"

@@ -3,7 +3,7 @@
 
 Reads `aw-watcher-window` + `aw-watcher-afk` (+ optional `aw-watcher-input`) for the
 target day, applies a 4-state machine, and writes labelled segments to
-`oxi-states_<host>` bucket.
+configured states bucket.
 
 States:
   ACTIVE_EDIT    last keyboard/mouse input within IDLE_TIMEOUT_SEC

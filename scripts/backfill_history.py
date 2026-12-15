@@ -2,7 +2,7 @@
 """backfill_history.py — one-shot processing of all historical days.
 
 Refreshes the JSONL index, then walks every day from `--since` (or earliest
-human turn) to today. It rebuilds selected oxi-* buckets and daily reports.
+human turn) to today. It rebuilds selected tracker buckets and daily reports.
 
 Idempotent: each daily run uses `replace_events_for_day`, so a repeat just
 overwrites the same day.

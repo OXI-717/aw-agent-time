@@ -21,8 +21,11 @@ __pycache__/
 # git worktrees (per-task isolation)
 .worktrees/
 
-# oxi-task-runner state (mcp.json содержит секреты — не коммитить)
+# task runner state (mcp.json содержит секреты — не коммитить)
 .task-runner/
 
 # Per-worktree GitHub account selector (local only).
 .gh-account
+
+# Local configuration and category overrides.
+private/

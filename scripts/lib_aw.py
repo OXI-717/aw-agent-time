@@ -10,7 +10,7 @@ import socket
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -114,29 +114,37 @@ def insert_events(bucket_id: str, events: Iterable[dict]) -> None:
     payload = list(events)
     if not payload:
         return
+    # Propagate failed writes so finalization keeps the retry marker.
+    _request("POST", f"/api/0/buckets/{bucket_id}/events", body=payload, retries=1)
+
+
+def _event_belongs_to_window(ev: dict, start: datetime, end: datetime) -> bool:
+    """Only delete events wholly contained in this UTC day."""
     try:
-        # POST /events is not idempotent, so explicitly opt out of retries.
-        _request("POST", f"/api/0/buckets/{bucket_id}/events", body=payload, retries=1)
-    except urllib.error.URLError as exc:
-        # AW server down or unreachable — log and continue rather than crash the tracker.
-        import sys
-        print(f"[lib_aw] insert_events({bucket_id}) failed: {exc}", file=sys.stderr)
+        ts = datetime.fromisoformat(str(ev["timestamp"]).replace("Z", "+00:00"))
+        duration = timedelta(seconds=float(ev["duration"]))
+        return (ts.tzinfo is not None and start <= ts < end and ts + duration <= end
+                and (duration > timedelta(0) or (duration == timedelta(0) and ts > start)))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def replace_events_for_day(bucket_id: str, day: datetime, events: list[dict]) -> None:
-    """Delete existing events in [day, day+1) and insert fresh.
-
-    Used by daily aggregation to make re-runs idempotent.
-    """
-    from datetime import timedelta as _td
+    """Replace day-owned events without deleting overlapping neighbors by ID."""
     start = day.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=timezone.utc)
-    end = start + _td(days=1)  # exclusive — covers full 24h incl. 23:59:59.x
-    existing = get_events(bucket_id, start, end)
+    end = start + timedelta(days=1)
+    # AW clips to query bounds. Read past both edges so even long cross-day
+    # events remain distinguishable from a genuine midnight-to-midnight row.
+    margin = timedelta(seconds=1)
+    existing = get_events(bucket_id, start - margin, end + margin)
     for ev in existing:
+        if not _event_belongs_to_window(ev, start, end):
+            continue
         try:
             _request("DELETE", f"/api/0/buckets/{bucket_id}/events/{ev['id']}")
-        except urllib.error.HTTPError:
-            pass
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
     insert_events(bucket_id, events)
 
 

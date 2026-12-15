@@ -41,8 +41,14 @@ tests/test_launchd_render.py
 tests/test_layer1_attribution.py
 tests/test_render_markdown.py
 tests/test_tmux_focus.py
+scripts/bb_threads.py
+tests/test_bb_attribution.py
+scripts/tracker_meetings.py
+tests/test_meetings.py
+scripts/bb_env.py
+tests/test_bb_env.py
+scripts/bb_turns.py
+tests/test_bb_turns.py
 tests/test_layer25_sessions.py
 scripts/check_public.sh
 .github/workflows/ci.yml
-scripts/bb_threads.py
-tests/test_bb_attribution.py

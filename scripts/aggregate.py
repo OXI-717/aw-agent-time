@@ -257,7 +257,7 @@ def day_completeness(
 
 
 def summarise_states(day: datetime) -> dict[str, dict[str, float]]:
-    """Return {state: {project: seconds}} from oxi-states bucket."""
+    """Return {state: {project: seconds}} from configured states bucket."""
     start = day.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=timezone.utc)
     end = start + timedelta(days=1)
     events = get_events(bucket_name("states"), start, end)
@@ -279,14 +279,105 @@ def summarise_engagement(day: datetime) -> dict[tuple[str, str], float]:
     return out
 
 
-def summarise_autonomous(day: datetime) -> dict[tuple[str, str], float]:
+def _autonomous_events(day: datetime) -> list[dict]:
     start = day.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=timezone.utc)
     end = start + timedelta(days=1)
-    events = get_events(bucket_name("autonomous"), start, end)
+    return get_events(bucket_name("autonomous"), start, end)
+
+
+def summarise_autonomous(day: datetime) -> dict[tuple[str, str], float]:
     out: dict[tuple[str, str], float] = defaultdict(float)
-    for ev in events:
+    for ev in _autonomous_events(day):
         out[(ev["data"].get("project", "?"), ev["data"].get("engine", "?"))] += ev["duration"]
     return out
+
+
+def summarise_autonomous_events(events: list[dict]) -> dict:
+    """Aggregate Layer 2.5 events by project, host, engine, source and role."""
+    total_seconds = 0.0
+    sources: dict[str, int] = defaultdict(int)
+    by_host: dict[str, float] = defaultdict(float)
+    by_engine: dict[str, float] = defaultdict(float)
+    all_threads: set[str] = set()
+    worker_seconds = 0.0
+    root_seconds = 0.0
+    by_project_raw: dict[str, dict] = {}
+
+    for ev in events:
+        dur = float(ev.get("duration") or 0)
+        if dur <= 0:
+            continue
+        data = ev.get("data") or {}
+        proj = data.get("project") or "?"
+        eng = data.get("engine") or "?"
+        src = data.get("source") or "task-runner"
+        host = data.get("host") or ""
+        task_id = data.get("task_id") or ""
+        is_worker = bool(data.get("is_worker")) or src in ("run_log", "project_status", "global_pipeline", "session_index")
+
+        total_seconds += dur
+        sources[src] += 1
+        by_engine[eng] += dur
+        if host:
+            by_host[host] += dur
+        if task_id:
+            all_threads.add(task_id)
+        if is_worker:
+            worker_seconds += dur
+        else:
+            root_seconds += dur
+
+        rec = by_project_raw.setdefault(proj, {
+            "seconds": 0.0,
+            "turns": 0,
+            "threads": set(),
+            "worker_seconds": 0.0,
+            "root_seconds": 0.0,
+            "engines": defaultdict(float),
+            "hosts": defaultdict(float),
+            "sources": set(),
+        })
+        rec["seconds"] += dur
+        rec["turns"] += 1
+        if task_id:
+            rec["threads"].add(task_id)
+        if is_worker:
+            rec["worker_seconds"] += dur
+        else:
+            rec["root_seconds"] += dur
+        rec["engines"][eng] += dur
+        if host:
+            rec["hosts"][host] += dur
+        rec["sources"].add(src)
+
+    by_project: dict[str, dict] = {}
+    for proj, rec in by_project_raw.items():
+        by_project[proj] = {
+            "seconds": rec["seconds"],
+            "turns": rec["turns"],
+            "threads": len(rec["threads"]),
+            "worker_seconds": rec["worker_seconds"],
+            "root_seconds": rec["root_seconds"],
+            "engines": dict(rec["engines"]),
+            "hosts": dict(rec["hosts"]),
+            "sources": sorted(rec["sources"]),
+        }
+
+    return {
+        "total_seconds": total_seconds,
+        "turns": sum(sources.values()),
+        "threads": len(all_threads),
+        "worker_seconds": worker_seconds,
+        "root_seconds": root_seconds,
+        "sources": dict(sources),
+        "by_host": dict(by_host),
+        "by_engine": dict(by_engine),
+        "by_project": by_project,
+    }
+
+
+def summarise_autonomous_details(day: datetime) -> dict:
+    return summarise_autonomous_events(_autonomous_events(day))
 
 
 def _is_noise_project(project: str) -> bool:
@@ -332,7 +423,48 @@ def _layer1_active_intervals(day: datetime) -> list[tuple[datetime, datetime, st
             project = ""  # eligible for L2 re-attribution
         ts = datetime.fromisoformat(ev["timestamp"].replace("Z", "+00:00"))
         out.append((ts, ts + timedelta(seconds=ev["duration"]), project))
+    return _with_meetings(out, _meeting_intervals(day))
+
+
+def _meeting_intervals(day: datetime) -> list[tuple[datetime, datetime, str]]:
+    """Calls from the meetings layer (Krisp / calendar+call app) as (start, end, project)."""
+    start = day.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=timezone.utc)
+    end = start + timedelta(days=1)
+    out = []
+    for ev in get_events(bucket_name("meetings"), start, end):
+        ts = datetime.fromisoformat(ev["timestamp"].replace("Z", "+00:00"))
+        out.append((ts, ts + timedelta(seconds=ev["duration"]), ev["data"].get("project", "")))
+    return sorted(out)
+
+
+def _cut(intervals, cuts):
+    """Parts of `intervals` outside every `cuts` interval."""
+    out = []
+    for a, b in intervals:
+        pieces = [(a, b)]
+        for ca, cb in cuts:
+            nxt = []
+            for pa, pb in pieces:
+                if cb <= pa or ca >= pb:
+                    nxt.append((pa, pb))
+                    continue
+                if pa < ca:
+                    nxt.append((pa, ca))
+                if cb < pb:
+                    nxt.append((cb, pb))
+            pieces = nxt
+        out.extend(p for p in pieces if p[1] > p[0])
     return out
+
+
+def _with_meetings(l1, meetings):
+    """A call outranks whatever window was in focus: cut Layer 1 slices out of call
+    intervals, then add the calls themselves (they count even while AFK)."""
+    if not meetings:
+        return l1
+    cuts = [(a, b) for a, b, _p in meetings]
+    out = [(pa, pb, project) for a, b, project in l1 for pa, pb in _cut([(a, b)], cuts)]
+    return out + list(meetings)
 
 
 def _layer2_engagement_spans(day: datetime) -> list[tuple[datetime, datetime, str]]:
@@ -427,9 +559,17 @@ def summarise_attribution(day: datetime) -> dict[str, float]:
         groups[group].append(interval)
         if data.get("attribution_ambiguous"):
             ambiguous.append(interval)
+    meetings = _meeting_intervals(day)
+    cuts = [(a, b) for a, b, _p in meetings]
+    # A call outranks the focused window here too: no minute is in two groups.
+    for name in list(groups):
+        groups[name] = _cut(groups[name], cuts)
+    ambiguous = _cut(ambiguous, cuts)
+    groups["meeting"] = cuts
+    all_active.extend(cuts)
     result = {
         name: _merge_intervals(groups.get(name, []))
-        for name in ("direct", "inferred", "application", "unattributed")
+        for name in ("direct", "inferred", "application", "unattributed", "meeting")
     }
     result["ambiguous"] = _merge_intervals(ambiguous)
     result["wallclock"] = _merge_intervals(all_active)
@@ -527,6 +667,7 @@ def render_markdown(
     daily_rows=None,
     attribution=None,
     now=None,
+    autonomous_details=None,
 ) -> str:
     date_s = day.strftime("%Y-%m-%d")
     generated_at = (now or datetime.now(timezone.utc)).astimezone()
@@ -604,6 +745,7 @@ def render_markdown(
                     "**Качество атрибуции:** "
                     f"напрямую {fmt_h(attribution.get('direct', 0.0))}; "
                     f"восстановлено {fmt_h(attribution.get('inferred', 0.0))}; "
+                    f"созвоны {fmt_h(attribution.get('meeting', 0.0))}; "
                     f"неоднозначно {fmt_h(ambiguous)} ({ambiguous_pct * 100:.0f}%)"
                 )
             lines.append("")
@@ -731,8 +873,55 @@ def render_markdown(
                 lines.append(f"- `{p}` — {fmt_h(secs)}")
             lines.append("")
 
-    lines += ["## Слой 2.5 — автономные агенты (task-runner)", ""]
-    if not autonomous:
+    lines += ["## Слой 2.5 — работа агентов (bb_turns / task-runner)", ""]
+    if autonomous_details and autonomous_details.get("turns", 0) > 0:
+        total = autonomous_details["total_seconds"]
+        src_names = sorted((autonomous_details.get("sources") or {}).keys())
+        src_str = ", ".join(f"`{s}`" for s in src_names) if src_names else "`task-runner`"
+        lines.append(
+            f"**Всего времени агентов:** {fmt_h(total)} "
+            f"(параллельное машинное время, отдельно от человеческого wall-clock; источники: {src_str})"
+        )
+        n_threads = autonomous_details.get("threads", 0)
+        n_turns = autonomous_details.get("turns", 0)
+        w_secs = autonomous_details.get("worker_seconds", 0.0)
+        r_secs = autonomous_details.get("root_seconds", 0.0)
+        lines.append(
+            f"- **Тредов / ходов:** {n_threads} / {n_turns} "
+            f"(воркеры {fmt_h(w_secs)} · корень {fmt_h(r_secs)})"
+        )
+        by_host = autonomous_details.get("by_host") or {}
+        if by_host:
+            hosts_str = ", ".join(
+                f"`{h}` {fmt_h(s)}" for h, s in sorted(by_host.items(), key=lambda x: -x[1])
+            )
+            lines.append(f"- **Хосты:** {hosts_str}")
+        by_engine = autonomous_details.get("by_engine") or {}
+        if by_engine:
+            eng_str = ", ".join(
+                f"`{e}` {fmt_h(s)}" for e, s in sorted(by_engine.items(), key=lambda x: -x[1])[:8]
+            )
+            lines.append(f"- **Провайдеры:** {eng_str}")
+        lines.append("")
+        lines += [
+            "| Проект | Время агентов | Тредов | Ходов | Воркеры / корень | Топ провайдеров |",
+            "|---|---:|---:|---:|---|---|",
+        ]
+        proj_items = sorted(
+            (autonomous_details.get("by_project") or {}).items(),
+            key=lambda x: -x[1]["seconds"],
+        )
+        for proj, rec in proj_items[:25]:
+            top_eng = ", ".join(
+                f"`{e}` {fmt_h(s)}"
+                for e, s in sorted((rec.get("engines") or {}).items(), key=lambda x: -x[1])[:3]
+            )
+            lines.append(
+                f"| `{proj}` | {fmt_h(rec['seconds'])} | {rec['threads']} | {rec['turns']} | "
+                f"{fmt_h(rec['worker_seconds'])} / {fmt_h(rec['root_seconds'])} | {top_eng} |"
+            )
+        lines.append("")
+    elif not autonomous:
         lines.append("_автономных задач не запускалось_")
     else:
         total = sum(autonomous.values())
@@ -749,7 +938,7 @@ def render_markdown(
         "",
         "- **Слой 1** = где ты физически был. Активно печатал; Читал/думал (≤8 мин после ввода); Не работал; Окно не в фокусе.",
         "- **Слой 2** = подтверждённые пользовательские ходы в Claude/Codex. Используется только как ограниченный fallback, когда прямого сигнала проекта нет.",
-        "- **Слой 2.5** = что молотили автономные агенты после `/oxi-task-runner`. НЕ включено в «Работа по проектам».",
+        "- **Слой 2.5** = реальное машинное время ходов агентов (`bb_turns` по всем хостам и провайдерам + локальные task-runner / автономные сессии). Параллельное время, НЕ включено в «Работа по проектам» и wall-clock человека.",
         "- **Реальное время за клавиатурой = проекты + прочая активность + неатрибуцированный остаток**. Не раздувается параллельностью; остаток — это печать в окне без распознанного проекта.",
         "- **⏳ / «День не закрыт»** = снимок на момент генерации, а не итог дня. Сутки считаются по "
         f"UTC-окну, поэтому файл дописывается до "
@@ -762,17 +951,30 @@ def render_markdown(
 
 def _render_day_report(day: datetime, now: datetime) -> str:
     """Collect all AW summaries for `day` and render the markdown report."""
+    auto_events = _autonomous_events(day)
+    autonomous: dict[tuple[str, str], float] = defaultdict(float)
+    for ev in auto_events:
+        autonomous[(ev["data"].get("project", "?"), ev["data"].get("engine", "?"))] += ev["duration"]
     return render_markdown(
         day,
         summarise_states(day),
         summarise_engagement(day),
-        summarise_autonomous(day),
+        autonomous,
         summarise_tmux_panes(day),
         summarise_by_umbrella(day),
         summarise_daily(day, days=7),
         summarise_attribution(day),
         now=now,
+        autonomous_details=summarise_autonomous_events(auto_events),
     )
+
+
+def _refresh_trackers(day: datetime, dry: bool) -> bool:
+    scripts = ("tracker_layer1.py", "tracker_layer2.py", "tracker_layer25.py", "tracker_meetings.py")
+    failed = [script for script in scripts if _run(script, day, dry) != 0]
+    if failed:
+        print(f"[aggregate] {day:%Y-%m-%d} incomplete: {', '.join(failed)} failed", file=sys.stderr)
+    return not failed
 
 
 def finalize_day(
@@ -798,23 +1000,8 @@ def finalize_day(
         return False  # no report file (or unreadable) — nothing to finalize
     if not stale:
         return False
-    if not skip_trackers:
-        # Finalizing is a one-way door: the redraw drops the staleness marker,
-        # so a later run will never retry this day. A tracker that failed means
-        # the figures are incomplete — leave the marker and let the next run
-        # try again rather than freezing a partial day forever.
-        failed = [
-            script
-            for script in ("tracker_layer1.py", "tracker_layer2.py", "tracker_layer25.py")
-            if _run(script, day, dry) != 0
-        ]
-        if failed:
-            print(
-                f"[aggregate] finalize {day:%Y-%m-%d} skipped: "
-                f"{', '.join(failed)} exited non-zero; day stays stale for retry",
-                file=sys.stderr,
-            )
-            return False
+    if not skip_trackers and not _refresh_trackers(day, dry):
+        return False
     out.write_text(_render_day_report(day, now), encoding="utf-8")
     print(f"[aggregate] finalized {out}", file=sys.stderr)
     return True
@@ -838,10 +1025,9 @@ def main() -> None:
     else:
         day = now
 
-    if not args.skip_trackers:
-        _run("tracker_layer1.py", day, args.dry_run)
-        _run("tracker_layer2.py", day, args.dry_run)
-        _run("tracker_layer25.py", day, args.dry_run)
+    if not args.skip_trackers and not _refresh_trackers(day, args.dry_run):
+        if not day_completeness(day, now)[0]:
+            raise SystemExit(1)  # preserve the previous report and its retry marker
 
     md = _render_day_report(day, now)
 

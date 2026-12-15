@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
-"""tracker_layer25.py — autonomous agent activity.
+"""tracker_layer25.py — agent machine runtime (bb turns + autonomous sessions).
 
 Sources:
-  session index (jsonl_indexer.py)  — activity spans of sessions classified as
-      autonomous: `codex exec`, Codex subagents, sessions inside
-      `.task-runner/worktrees/`. Works with any orchestrator or none.
+  bb_turns (bb_turns.py)              — incremental SQLite index of real agent
+      turn intervals (`turn/started` → terminal turn event) across all bb hosts
+      and providers (`acp-*`, `codex`, `claude-code`, etc.).
+  session index (jsonl_indexer.py)    — activity spans of local sessions
+      classified as autonomous (`codex exec`, Codex subagents, `.task-runner/worktrees/`).
   ~/.task-runner/pipelines/*/state.json + run.log         (optional enrichment)
   <project>/.task-runner/status.json                       (optional enrichment)
 
-Worktree sessions are taken from task-runner when its state exists (task ids,
-results) and from the session index otherwise, never from both.
+Deduplication:
+  - Local `session_index` / task-runner events already represented by an
+    overlapping local `bb_turns` event (or matching `provider_thread_id`) are
+    skipped so local agents run through bb are never counted twice.
+  - Worktree sessions are taken from task-runner when its state exists (task ids,
+    results) and from the session index otherwise, never from both.
 
-Each task becomes one AW event with `{engine, project, task_id, pipeline_id, result}`.
-Bucket: `oxi-autonomous_<host>`.
+Each turn/task becomes one AW event in bucket `<prefix>-autonomous_<host>`.
 
-This layer is INDEPENDENT of user wall-clock — it represents agent runtime that the
-user delegated. Do NOT add this to Layer 1 totals.
+This layer is INDEPENDENT of user wall-clock — it represents parallel machine
+agent runtime. Do NOT add this to Layer 1 totals.
 """
 from __future__ import annotations
 
@@ -29,6 +34,7 @@ from pathlib import Path
 from typing import Iterator
 
 sys.path.insert(0, str(Path(__file__).parent))
+import bb_turns
 from lib_aw import (
     INDEX_DB_PATH,
     TASK_RUNNER_CACHE_PATH,
@@ -179,7 +185,7 @@ def events_from_status_json(path: Path) -> list[dict]:
 
 # ── global pipeline reader ────────────────────────────────────────────────────
 def _events_from_run_log(pdir: Path, project: str, engine: str, pipeline_id: str) -> list[dict]:
-    """Per-task events from run.log JSONL (python oxi_tr engine, v5+).
+    """Per-task events from run.log JSONL (Python runner engine, v5+).
 
     Pairs `headless_launched` / `headless_complete` records by task_id in order
     (a task may relaunch on retry). A launch without a matching complete
@@ -244,7 +250,7 @@ def _events_from_run_log(pdir: Path, project: str, engine: str, pipeline_id: str
 def _iter_pipeline_dirs() -> Iterator[Path]:
     """Yield pipeline dirs from both live `pipelines/` and `pipelines-archive/`.
 
-    Since oxi-skills#1010 cleanup MOVES finished pipeline dirs into
+    Pipeline cleanup MOVES finished pipeline dirs into
     `pipelines-archive/` instead of deleting them, so history survives there.
     The archive also holds manually-created container dirs (e.g.
     `manual-2026-07-16-project-a/tr-*`) — walk one nesting level deep and treat any
@@ -282,7 +288,7 @@ def events_from_global_pipelines() -> list[dict]:
         pipeline_id = state.get("pipeline_id") or pdir.name
         repo = state.get("repo") or "unknown"
         # bash engine (≤2026-06) wrote created_ts/updated_ts + options.engine;
-        # python oxi_tr (v5+) writes started_at/finished_at + top-level engine.
+        # Python runner (v5+) writes started_at/finished_at + top-level engine.
         created = _parse_iso(state.get("created_ts") or state.get("started_at"))
         updated = _parse_iso(state.get("updated_ts") or state.get("finished_at"))
         engine = state.get("options", {}).get("engine") or state.get("engine") or "unknown"
@@ -404,6 +410,88 @@ def events_from_session_index(start: datetime, end: datetime, tr_events: list[di
     return out
 
 
+# ── deduplication against bb_turns ────────────────────────────────────────────
+_DEDUP_TOLERANCE_SEC = 5.0
+
+
+def _project_keys(data: dict) -> set[str]:
+    keys: set[str] = set()
+    for field in ("project", "raw_project", "bb_project"):
+        val = (data.get(field) or "").strip().lower()
+        if val and val not in ("unknown", "?"):
+            keys.add(val)
+    return keys
+
+
+def _engine_family(engine: str) -> str:
+    low = (engine or "").strip().lower()
+    if low in ("claude", "claude-code"):
+        return "claude"
+    if low.startswith("codex"):
+        return "codex"
+    return low
+
+
+def _covered_by_bb_turns(ev: dict, bb_events: list[dict]) -> bool:
+    """True when a local task-runner / session_index event is already covered by bb_turns.
+
+    Requires session/task identity (never drops concurrent standalone work solely
+    because of project + time overlap):
+      1) Exact provider_thread_id match (e.g. Codex rollout UUID or Claude session UUID
+         matches the bb turn's `providerThreadId`), or
+      2) Matching local Codex `subagent` span contained within a local-host Codex bb turn
+         in the same project (Codex subagents only run inside a parent Codex turn).
+    """
+    if not bb_events:
+        return False
+    t = _parse_iso(ev.get("timestamp"))
+    if not t:
+        return False
+    ev_a = t.timestamp()
+    ev_dur = float(ev.get("duration") or 0)
+    ev_b = ev_a + ev_dur
+    ev_data = ev.get("data") or {}
+    ev_task = str(ev_data.get("task_id") or "").strip()
+    ev_engine = _engine_family(ev_data.get("engine") or "")
+    ev_keys = _project_keys(ev_data)
+    is_codex_subagent = (
+        ev_data.get("source") == "session_index"
+        and ev_data.get("result") == "subagent"
+        and ev_engine == "codex"
+    )
+
+    for bb_ev in bb_events:
+        bb_data = bb_ev.get("data") or {}
+        bt = _parse_iso(bb_ev.get("timestamp"))
+        if not bt:
+            continue
+        bb_a = bt.timestamp()
+        bb_dur = float(bb_ev.get("duration") or 0)
+        bb_b = bb_a + bb_dur
+
+        # 1. Exact session identity via provider_thread_id.
+        prov_tid = str(bb_data.get("provider_thread_id") or "").strip()
+        if prov_tid and ev_task and (ev_task == prov_tid or ev_task.endswith(prov_tid)):
+            if bb_b + _DEDUP_TOLERANCE_SEC >= ev_a and bb_a - _DEDUP_TOLERANCE_SEC <= ev_b:
+                return True
+
+        # 2. Local Codex subagent contained inside a local-host Codex bb turn of the same project.
+        if not is_codex_subagent:
+            continue
+        if bb_data.get("is_local_host") is False:
+            continue
+        if _engine_family(bb_data.get("engine") or "") != "codex":
+            continue
+        if not ev_keys or not (ev_keys & _project_keys(bb_data)):
+            continue
+        # Require interval containment (ev_a..ev_b inside bb_a..bb_b). Minimum-length
+        # 60s spans from a single JSONL record only need their start inside the turn.
+        if bb_a - _DEDUP_TOLERANCE_SEC <= ev_a <= bb_b + _DEDUP_TOLERANCE_SEC:
+            if ev_b <= bb_b + _DEDUP_TOLERANCE_SEC or ev_dur <= 60.0 + 1e-6:
+                return True
+    return False
+
+
 # ── filtering by day ──────────────────────────────────────────────────────────
 def _within(ev: dict, start: datetime, end: datetime) -> bool:
     t = _parse_iso(ev["timestamp"])
@@ -413,18 +501,7 @@ def _within(ev: dict, start: datetime, end: datetime) -> bool:
     return not (ev_end < start or t >= end)
 
 
-def collect_for_day(day: datetime) -> list[dict]:
-    start = day.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=timezone.utc)
-    end = start + timedelta(days=1)
-
-    events: list[dict] = []
-    for path in iter_project_status_files():
-        events.extend(events_from_status_json(path))
-    events.extend(events_from_global_pipelines())
-    events.extend(events_from_session_index(start, end, events))
-
-    # Filter to events that overlap with target day. Also clip duration so we don't
-    # count a 17-hour-long pipeline against just today.
+def _clip_to_day(events: list[dict], start: datetime, end: datetime) -> list[dict]:
     filtered: list[dict] = []
     for ev in events:
         t = _parse_iso(ev["timestamp"])
@@ -441,20 +518,92 @@ def collect_for_day(day: datetime) -> list[dict]:
         if clipped["duration"] < 1:
             continue
         filtered.append(clipped)
-
     return filtered
 
 
+def collect_for_day(
+    day: datetime,
+    *,
+    include_bb: bool = True,
+    sync_bb: bool = True,
+) -> list[dict]:
+    start = day.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=timezone.utc)
+    end = start + timedelta(days=1)
+
+    bb_events: list[dict] = []
+    if include_bb and TRACKER_CONFIG.bb_turns_enabled:
+        require_sync = sync_bb and end <= datetime.now(timezone.utc)
+        try:
+            turns = bb_turns.events_for_day(day, sync=sync_bb, require_sync=require_sync)
+            bb_events = _clip_to_day(turns, start, end)
+        except Exception as exc:
+            if require_sync:
+                raise
+            print(f"[layer25] WARN: bb_turns failed ({exc}); falling back to local sources", file=sys.stderr)
+
+    local_events: list[dict] = []
+    for path in iter_project_status_files():
+        local_events.extend(events_from_status_json(path))
+    local_events.extend(events_from_global_pipelines())
+    local_events.extend(events_from_session_index(start, end, local_events))
+
+    # Filter local events to target day first, then drop those already covered by bb_turns.
+    clipped_local = _clip_to_day(local_events, start, end)
+    deduped_local = [ev for ev in clipped_local if not _covered_by_bb_turns(ev, bb_events)]
+    if bb_events and len(clipped_local) != len(deduped_local):
+        skipped = len(clipped_local) - len(deduped_local)
+        print(f"[layer25] deduped {skipped} local event(s) already covered by bb_turns", file=sys.stderr)
+
+    return bb_events + deduped_local
+
+
 # ── CLI ──────────────────────────────────────────────────────────────────────
-def run_for_day(day: datetime, dry_run: bool) -> None:
-    events = collect_for_day(day)
-    print(f"[layer25] {len(events)} autonomous task-events for {day.date().isoformat()}", file=sys.stderr)
-    by: dict[tuple[str, str], float] = {}
+def run_for_day(day: datetime, dry_run: bool, *, include_bb: bool = True, sync_bb: bool = True) -> None:
+    events = collect_for_day(day, include_bb=include_bb, sync_bb=sync_bb)
+    total_secs = sum(ev["duration"] for ev in events)
+    sources: dict[str, int] = {}
+    by_proj: dict[str, dict] = {}
+    by_host: dict[str, float] = {}
+    by_eng: dict[str, float] = {}
     for ev in events:
-        key = (ev["data"]["project"], ev["data"]["engine"])
-        by[key] = by.get(key, 0) + ev["duration"]
-    for (proj, eng), secs in sorted(by.items(), key=lambda x: -x[1])[:25]:
-        print(f"  {proj:<30s} engine={eng:<10s} {secs/60:6.1f}m", file=sys.stderr)
+        data = ev["data"]
+        src = data.get("source") or "unknown"
+        sources[src] = sources.get(src, 0) + 1
+        proj = data.get("project") or "unknown"
+        eng = data.get("engine") or "unknown"
+        host = data.get("host") or "local"
+        dur = float(ev["duration"])
+        by_host[host] = by_host.get(host, 0.0) + dur
+        by_eng[eng] = by_eng.get(eng, 0.0) + dur
+        rec = by_proj.setdefault(proj, {"secs": 0.0, "turns": 0, "threads": set(), "workers": 0.0, "root": 0.0})
+        rec["secs"] += dur
+        rec["turns"] += 1
+        if data.get("task_id"):
+            rec["threads"].add(data["task_id"])
+        if data.get("is_worker"):
+            rec["workers"] += dur
+        else:
+            rec["root"] += dur
+
+    src_summary = ", ".join(f"{k}={v}" for k, v in sorted(sources.items()))
+    print(
+        f"[layer25] {len(events)} events ({total_secs/3600:.2f}h) for {day.date().isoformat()}"
+        + (f" [{src_summary}]" if src_summary else ""),
+        file=sys.stderr,
+    )
+    if by_host:
+        hosts_str = ", ".join(f"{h}={s/60:.1f}m" for h, s in sorted(by_host.items(), key=lambda x: -x[1]))
+        print(f"  hosts:   {hosts_str}", file=sys.stderr)
+    if by_eng:
+        eng_str = ", ".join(f"{e}={s/60:.1f}m" for e, s in sorted(by_eng.items(), key=lambda x: -x[1])[:8])
+        print(f"  engines: {eng_str}", file=sys.stderr)
+    for proj, rec in sorted(by_proj.items(), key=lambda x: -x[1]["secs"])[:25]:
+        print(
+            f"  {proj:<24s} {rec['secs']/60:7.1f}m  "
+            f"threads={len(rec['threads']):<4d} turns={rec['turns']:<4d} "
+            f"(worker={rec['workers']/60:.1f}m root={rec['root']/60:.1f}m)",
+            file=sys.stderr,
+        )
 
     if dry_run:
         print("[layer25] DRY RUN — not writing", file=sys.stderr)
@@ -470,6 +619,8 @@ def main() -> None:
     p.add_argument("--yesterday", action="store_true")
     p.add_argument("--date", help="YYYY-MM-DD")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--no-bb", action="store_true", help="skip bb_turns source")
+    p.add_argument("--no-bb-sync", action="store_true", help="use cached bb_turns SQLite without calling bb CLI")
     args = p.parse_args()
 
     now = datetime.now(timezone.utc)
@@ -479,7 +630,7 @@ def main() -> None:
         day = now - timedelta(days=1)
     else:
         day = now
-    run_for_day(day, args.dry_run)
+    run_for_day(day, args.dry_run, include_bb=not args.no_bb, sync_bb=not args.no_bb_sync)
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ Local time tracking for people working with AI agents, built on ActivityWatch.
 |---|---|---|
 | 1 | Human computer activity and project attribution | Window, AFK, optional input and focused tmux pane events |
 | 2 | Human engagement with AI sessions | Local Claude Code and Codex JSONL logs |
-| 2.5 | Autonomous agent runtime | Autonomous sessions from the session index (`codex exec`, Codex subagents, worktree sessions); optional task-runner enrichment |
+| 2.5 | Autonomous agent runtime | BB turns, autonomous sessions and task-runner events |
 
 **These layers overlap; never add them into total human working hours.** Autonomous
 runs may also overlap each other. Missing observations are not proof of no work.
@@ -15,7 +15,7 @@ All daily reports currently use **UTC calendar days**, including `--today`.
 ```text
 ActivityWatch window/AFK/input ──> Layer 1 ─┐
 Claude Code / Codex JSONL ───────> Layer 2 ─┼─> local Markdown report
-Autonomous sessions (+ task-runner) > Layer 2.5┘
+BB turns / autonomous sessions ─> Layer 2.5┘
 ```
 
 [Русская инструкция](README.ru.md) · [Synthetic report](docs/example-report.md)
@@ -55,16 +55,14 @@ python3 scripts/jsonl_indexer.py
 python3 scripts/aggregate.py --today --no-obsidian
 ```
 
-The indexer builds or updates the local AI-session index. The aggregation command **runs the three trackers and replaces their derived daily
+The indexer builds or updates the local AI-session index. The aggregation command **runs the trackers and replaces their derived daily
 buckets**, then prints a report. Original watcher events are not modified. Use
-this when you want to collect current results. Layer 2.5 works without any
-orchestrator: it reads activity spans of autonomous sessions from the session index
-(`codex exec`, Codex subagents, any Claude Code/Codex session running inside
-`.task-runner/worktrees/`). Background Claude Code runs (`claude -p`) are not yet
-distinguishable from interactive SDK sessions, and other agents (OpenCode, OpenClaw,
-Cursor, Gemini) are not indexed yet. Compatible task-runner data, when present, adds
-task ids and results; configure `paths.layer25_project_roots` for per-project discovery.
-It is not a universal parser for every agent runner.
+this when you want to collect current results. Layer 2.5 combines BB turns with
+autonomous sessions (including `codex exec`, Codex subagents and task-runner worktrees) and compatible task-runner data. Set `paths.layer25_project_roots`
+for per-project discovery. If you do not use BB, set `turns_enabled = false`
+in `[bb]` in `config.toml`. Otherwise a closed day requires a successful BB sync.
+Open-day snapshots can still use cached turns. For a custom machine alias, set
+`local_host_id` in `[bb]` to the machine ID shown by `bb machine list`.
 
 For reporting from existing buckets without rerunning trackers or writing reports:
 

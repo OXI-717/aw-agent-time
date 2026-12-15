@@ -148,7 +148,7 @@ def test_direct_layer1_project_is_not_overwritten_by_layer2(monkeypatch):
         aggregate,
         "_layer1_active_intervals",
         lambda _day: [
-            (_dt("2026-01-01T10:00:00"), _dt("2026-01-01T10:30:00"), "oxi-skills")
+            (_dt("2026-01-01T10:00:00"), _dt("2026-01-01T10:30:00"), "example-tools")
         ],
     )
     monkeypatch.setattr(
@@ -159,13 +159,13 @@ def test_direct_layer1_project_is_not_overwritten_by_layer2(monkeypatch):
     monkeypatch.setattr(
         aggregate,
         "categorize_project",
-        lambda project: ["Work", "OXI", project],
+        lambda project: ["Work", "Example", project],
     )
 
     summary = aggregate.summarise_by_umbrella(_dt("2026-01-01T00:00:00"))
 
-    assert summary["coding"]["OXI"]["oxi-skills"] == 1800
-    assert "project-d" not in summary["coding"]["OXI"]
+    assert summary["coding"]["Example"]["example-tools"] == 1800
+    assert "project-d" not in summary["coding"]["Example"]
 
 
 def test_attribution_quality_uses_interval_unions(monkeypatch):
@@ -189,7 +189,8 @@ def test_attribution_quality_uses_interval_unions(monkeypatch):
             },
         },
     ]
-    monkeypatch.setattr(aggregate, "get_events", lambda *_args, **_kwargs: events)
+    monkeypatch.setattr(aggregate, "get_events",
+                        lambda bucket, *_a, **_k: [] if "meetings" in bucket else events)
 
     quality = aggregate.summarise_attribution(_dt("2026-01-01T00:00:00"))
 
@@ -198,6 +199,7 @@ def test_attribution_quality_uses_interval_unions(monkeypatch):
         "inferred": 30.0,
         "application": 0.0,
         "unattributed": 0.0,
+        "meeting": 0.0,
         "ambiguous": 30.0,
         "wallclock": 90.0,
     }

@@ -10,6 +10,7 @@ minutes and `bb thread list` over ~1000 threads takes seconds.
 from __future__ import annotations
 
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -19,32 +20,42 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from lib_aw import STATE_DIR, real_project_from_cwd
+import bb_env
+from lib_aw import STATE_DIR, TRACKER_CONFIG, real_project_from_cwd
 
 CACHE_FILE = STATE_DIR / "bb_title_projects.json"
 CACHE_TTL_SEC = 600
 # Per bb call; the whole rebuild is 5 calls and must fit the tracker cadence.
 BB_TIMEOUT_SEC = 30
 # Bump when the cached entry shape changes; older caches are rebuilt, not trusted.
-CACHE_VERSION = 2
+CACHE_VERSION = 3  # 3: container-root threads classified by title
 BB_APP_CLI = "/Applications/bb.app/Contents/Resources/app.asar.unpacked/node_modules/bb-app/host-daemon/dist/bb"
 # Titles that are bb chrome, not a thread.
 GENERIC_TITLES = {"bb", "проект", "project", "new thread", "новый тред", ""}
 
 
 def _bb_cli() -> str | None:
-    for candidate in (os.environ.get("BB_CLI"), shutil.which("bb"), BB_APP_CLI):
-        if candidate and Path(candidate).exists():
-            return candidate
-    return None
+    return bb_env.bb_cli()
 
 
 def _bb_json(cli: str, *args: str) -> list[dict]:
-    out = subprocess.run([cli, *args, "--json"], capture_output=True, text=True, timeout=BB_TIMEOUT_SEC)
+    argv, env = bb_env.bb_command(*args, "--json")
+    out = subprocess.run(argv, capture_output=True, text=True, timeout=BB_TIMEOUT_SEC, env=env)
     if out.returncode != 0:
-        raise RuntimeError(f"bb {' '.join(args)} failed: {out.stderr.strip()[:200]}")
+        raise RuntimeError(f"bb {' '.join(args)} failed: {(out.stderr or out.stdout).strip()[:200]}")
     data = json.loads(out.stdout)
     return data if isinstance(data, list) else data.get("items") or data.get("environments") or []
+
+
+def project_for_thread(path: str, title: str) -> str:
+    """Project of a thread. A thread started at a container root (a folder that only
+    holds projects, e.g. ~/projects) says nothing by its path: classify it by title."""
+    here = Path(path).expanduser().resolve()
+    if any(here == root.expanduser().resolve() for root in TRACKER_CONFIG.bb_container_roots):
+        for pattern, project in TRACKER_CONFIG.bb_title_rules.items():
+            if re.search(pattern, title):
+                return project
+    return real_project_from_cwd(path)
 
 
 def _build_map() -> dict[str, list[list]]:
@@ -67,7 +78,7 @@ def _build_map() -> dict[str, list[list]]:
         if title in GENERIC_TITLES or not path:
             continue
         # `<repo>/.worktrees/<branch…>` belongs to the repo, not to a project named after the branch.
-        project = real_project_from_cwd(path.split("/.worktrees/", 1)[0])
+        project = project_for_thread(path.split("/.worktrees/", 1)[0], t.get("title") or "")
         if project and project not in ("unknown", "?"):
             out.setdefault(title, []).append([project, t.get("createdAt") or 0, t.get("updatedAt") or 0])
     return out
@@ -76,11 +87,20 @@ def _build_map() -> dict[str, list[list]]:
 _MAP: dict[str, list[list]] | None = None
 
 
+def _rules_fingerprint() -> str:
+    """Changes whenever container roots or title rules change."""
+    import hashlib
+    # Rule order decides the first match, so it is part of the fingerprint (no sorting).
+    raw = json.dumps({"roots": sorted(str(p) for p in TRACKER_CONFIG.bb_container_roots),
+                      "rules": list(TRACKER_CONFIG.bb_title_rules.items())}, ensure_ascii=False)
+    return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+
 def _read_cache() -> tuple[dict[str, list[list]] | None, float]:
     try:
         doc = json.loads(CACHE_FILE.read_text())
-        if doc.get("version") != CACHE_VERSION:
-            return None, 0.0
+        if doc.get("version") != CACHE_VERSION or doc.get("rules") != _rules_fingerprint():
+            return None, 0.0  # entries were classified under other rules: rebuild, do not merge
         return doc["map"], float(doc.get("built_at", 0))
     except (OSError, ValueError, KeyError):
         return None, 0.0
@@ -119,7 +139,8 @@ def title_map() -> dict[str, list[list]]:
     # carry the old title. Current titles override their old entries.
     _MAP = _merge_maps(cached or {}, fresh)
     CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    CACHE_FILE.write_text(json.dumps({"version": CACHE_VERSION, "built_at": time.time(), "map": _MAP}, ensure_ascii=False))
+    CACHE_FILE.write_text(json.dumps({"version": CACHE_VERSION, "rules": _rules_fingerprint(),
+                                      "built_at": time.time(), "map": _MAP}, ensure_ascii=False))
     return _MAP
 
 

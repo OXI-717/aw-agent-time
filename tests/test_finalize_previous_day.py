@@ -98,6 +98,7 @@ def test_reruns_all_three_trackers_for_the_closed_window(vault, runs, rendered):
         ("tracker_layer1.py", DAY, False),
         ("tracker_layer2.py", DAY, False),
         ("tracker_layer25.py", DAY, False),
+        ("tracker_meetings.py", DAY, False),
     ]
 
 
@@ -192,7 +193,7 @@ def test_main_today_runs_yesterday_trackers_without_skip_flag(
     _write_stale(vault, day=yesterday)
     _argv(monkeypatch, "--today")
     aggregate.main()
-    assert [day.date() for _s, day, _d in runs].count(yesterday.date()) == 3
+    assert [day.date() for _s, day, _d in runs].count(yesterday.date()) == 4
 
 
 def test_main_explicit_date_skips_finalize(monkeypatch, vault, runs, rendered):
@@ -252,3 +253,15 @@ def test_run_reports_the_tracker_exit_code(tmp_path, monkeypatch):
 
     assert aggregate._run("ok.py", DAY, dry=False) == 0
     assert aggregate._run("boom.py", DAY, dry=False) == 3
+
+
+def test_manual_closed_day_does_not_replace_report_on_bb_failure(vault, rendered, monkeypatch):
+    out = _write_stale(vault)
+    original = out.read_bytes()
+    monkeypatch.setattr(aggregate, '_run', lambda script, day, dry: int(script == 'tracker_layer25.py'))
+    _argv(monkeypatch, '--date', DAY.date().isoformat())
+    with pytest.raises(SystemExit) as exc:
+        aggregate.main()
+    assert exc.value.code != 0
+    assert out.read_bytes() == original
+    assert not rendered

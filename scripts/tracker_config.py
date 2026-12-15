@@ -6,7 +6,8 @@ Public defaults are deliberately neutral. Put local/private overrides in
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,14 @@ class TrackerConfig:
     launchd_label_prefix: str
     python: str
     aw_host: str
+    meeting_krisp_dirs: list[Path] = field(default_factory=list)
+    meeting_calendar_profiles: list[Path] = field(default_factory=list)
+    meeting_call_apps: list[str] = field(default_factory=list)
+    meeting_project_rules: dict[str, str] = field(default_factory=dict)
+    bb_container_roots: list[Path] = field(default_factory=list)
+    bb_turns_enabled: bool = True
+    bb_local_host_id: str = ""
+    bb_title_rules: dict[str, str] = field(default_factory=dict)
 
 
 def _read_toml(path: Path) -> dict[str, Any]:
@@ -60,16 +69,27 @@ def _str_env(name: str, current: str) -> str:
 def load_config(config_path: str | Path | None = None) -> TrackerConfig:
     explicit = config_path is not None or bool(os.environ.get("AW_TRACKER_CONFIG"))
     if config_path is None:
-        config_path = os.environ.get("AW_TRACKER_CONFIG") or REPO_ROOT / "config.toml"
+        config_path = os.environ.get("AW_TRACKER_CONFIG") or None  # empty value = unset
+    if config_path is None:
+        # A checkout may keep its config in git under private/ instead of a root file.
+        root, private = REPO_ROOT / "config.toml", REPO_ROOT / "private" / "config.toml"
+        config_path = root if root.exists() or not private.exists() else private
     path = Path(config_path).expanduser().resolve()
     if explicit and not path.is_file():
         raise FileNotFoundError(f"Tracker configuration file not found: {path}")
+    if not explicit and not path.exists():
+        # Loud on purpose: running on defaults once silently broke the owner's
+        # tracker for five days (wrong buckets, no reports).
+        print(f"[tracker_config] WARNING: no config at {path}; using built-in defaults "
+              "(copy config.example.toml to config.toml)", file=sys.stderr)
     data = _read_toml(path) if path.exists() else {}
 
     tracker = data.get("tracker") or {}
     paths = data.get("paths") or {}
     classification = data.get("classification") or {}
     launchd = data.get("launchd") or {}
+    meetings = data.get("meetings") or {}
+    bbcfg = data.get("bb") or {}
 
     bucket_prefix = str(tracker.get("bucket_prefix") or "aw-agent-time")
     client_name = str(tracker.get("client_name") or "aw-agent-time")
@@ -111,6 +131,14 @@ def load_config(config_path: str | Path | None = None) -> TrackerConfig:
         launchd_label_prefix=str(launchd.get("label_prefix") or "com.example.aw-agent-time"),
         python=str(launchd.get("python") or os.environ.get("PYTHON", "python3")),
         aw_host=str(tracker.get("aw_host") or "http://localhost:5600").rstrip("/"),
+        meeting_krisp_dirs=[p for p in (_path(str(i), path.parent) for i in meetings.get("krisp_dirs") or []) if p],
+        meeting_calendar_profiles=[p for p in (_path(str(i), path.parent) for i in meetings.get("calendar_profiles") or []) if p],
+        meeting_call_apps=[str(a).lower() for a in meetings.get("call_apps") or []],
+        meeting_project_rules={str(k): str(v) for k, v in (meetings.get("project_rules") or {}).items()},
+        bb_container_roots=[p for p in (_path(str(i), path.parent) for i in bbcfg.get("container_roots") or []) if p],
+        bb_turns_enabled=bbcfg.get("turns_enabled", True) is not False,
+        bb_local_host_id=str(bbcfg.get("local_host_id") or "").strip(),
+        bb_title_rules={str(k): str(v) for k, v in (bbcfg.get("title_rules") or {}).items()},
     )
 
 

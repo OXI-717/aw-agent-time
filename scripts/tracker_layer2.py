@@ -6,7 +6,7 @@ Reads:
   ~/.codex/sessions/YYYY/MM/DD/*.jsonl (Codex CLI rollouts)
 
 Computes engagement blocks from genuine human user turns with gaps ≤ GAP_LIMIT.
-Each block becomes one AW event in bucket `oxi-engagement_<host>` with
+Each block becomes one AW event in bucket `<prefix>-engagement_<host>` with
 `{engine, project, session_id}`.
 
 This complements `agentlytics` (which has its own dashboard). We pipe minimal data

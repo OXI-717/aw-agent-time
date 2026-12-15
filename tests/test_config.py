@@ -79,3 +79,29 @@ client_name = "public-client"
         monkeypatch.delenv("AW_TRACKER_CONFIG", raising=False)
         importlib.reload(tracker_config)
         importlib.reload(lib_aw)
+
+
+def test_private_config_is_used_when_root_config_missing(tmp_path, monkeypatch):
+    import tracker_config
+    (tmp_path / "private").mkdir()
+    (tmp_path / "private" / "config.toml").write_text('[tracker]\nbucket_prefix = "priv"\n')
+    monkeypatch.setattr(tracker_config, "REPO_ROOT", tmp_path)
+    monkeypatch.delenv("AW_TRACKER_CONFIG", raising=False)
+    assert tracker_config.load_config().bucket_prefix == "priv"
+
+
+def test_missing_config_warns_loudly(tmp_path, monkeypatch, capsys):
+    import tracker_config
+    monkeypatch.setattr(tracker_config, "REPO_ROOT", tmp_path)
+    monkeypatch.delenv("AW_TRACKER_CONFIG", raising=False)
+    tracker_config.load_config()
+    assert "WARNING: no config" in capsys.readouterr().err
+
+
+def test_empty_env_var_behaves_as_unset(tmp_path, monkeypatch):
+    import tracker_config
+    (tmp_path / "private").mkdir()
+    (tmp_path / "private" / "config.toml").write_text('[tracker]\nbucket_prefix = "priv"\n')
+    monkeypatch.setattr(tracker_config, "REPO_ROOT", tmp_path)
+    monkeypatch.setenv("AW_TRACKER_CONFIG", "")
+    assert tracker_config.load_config().bucket_prefix == "priv"

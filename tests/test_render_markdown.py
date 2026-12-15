@@ -110,7 +110,7 @@ def test_render_shows_attribution_quality_and_ambiguity(m_wallclock):
         states={},
         engagement={},
         autonomous={},
-        umbrella_today={"coding": {"OXI": {"oxi-skills": 3600}}, "other": {}},
+        umbrella_today={"coding": {"Example": {"example-tools": 3600}}, "other": {}},
         attribution={
             "direct": 3600,
             "inferred": 1200,

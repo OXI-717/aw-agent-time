@@ -37,3 +37,10 @@ portfolio_groups = {}
 label_prefix = "com.example.aw-agent-time"
 python = "python3"
 # log_dir = "state/logs"
+
+[bb]
+# Set to false for local-only tracking without the BB CLI.
+turns_enabled = true
+# Optional machine ID from bb machine list if BB uses a custom host alias.
+# BB_HOST_ID takes precedence. With neither set, only unique host names match.
+# local_host_id = "your-machine-id"

@@ -358,6 +358,22 @@ def _covered_by_task_runner(cwd: str, a: float, b: float, tr_events: list[dict])
     return False
 
 
+def _codex_parent(path: str) -> str:
+    """Read only the header. Missing evidence must preserve the indexed span."""
+    try:
+        with Path(path).open("rb") as stream:
+            header = json.loads(stream.readline(1024 * 1024))
+        if not isinstance(header, dict) or header.get("type") != "session_meta":
+            return ""
+        payload = header["payload"]
+        parent = payload.get("parent_thread_id")
+        if not parent:
+            parent = payload["source"]["subagent"]["thread_spawn"]["parent_thread_id"]
+        return parent.strip() if isinstance(parent, str) else ""
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ""
+
+
 def events_from_session_index(start: datetime, end: datetime, tr_events: list[dict]) -> list[dict]:
     """Autonomous sessions from the local session index, one event per activity span.
 
@@ -387,6 +403,7 @@ def events_from_session_index(start: datetime, end: datetime, tr_events: list[di
     ).fetchall()
     con.close()
     out: list[dict] = []
+    parents: dict[str, str] = {}
     for path, a, b, engine, cwd, source in rows:
         # A span of a single record still means the agent did something.
         dur = max(b - a, 60.0)
@@ -395,6 +412,8 @@ def events_from_session_index(start: datetime, end: datetime, tr_events: list[di
         norm = cwd.replace("\\", "/")
         if "/.task-runner/worktrees/" in norm and _covered_by_task_runner(norm, a, b, tr_events):
             continue
+        if engine == "codex" and source == "subagent" and path not in parents:
+            parents[path] = _codex_parent(path)
         out.append({
             "timestamp": iso(datetime.fromtimestamp(a, tz=timezone.utc)),
             "duration": dur,
@@ -405,6 +424,7 @@ def events_from_session_index(start: datetime, end: datetime, tr_events: list[di
                 "status": "?",
                 "result": source or "?",
                 "source": "session_index",
+                **({"parent_thread_id": parents[path]} if parents.get(path) else {}),
             },
         })
     return out
@@ -440,7 +460,7 @@ def _covered_by_bb_turns(ev: dict, bb_events: list[dict]) -> bool:
       1) Exact provider_thread_id match (e.g. Codex rollout UUID or Claude session UUID
          matches the bb turn's `providerThreadId`), or
       2) Matching local Codex `subagent` span contained within a local-host Codex bb turn
-         in the same project (Codex subagents only run inside a parent Codex turn).
+         in the same project with a verified parent session.
     """
     if not bb_events:
         return False
@@ -478,7 +498,9 @@ def _covered_by_bb_turns(ev: dict, bb_events: list[dict]) -> bool:
         # 2. Local Codex subagent contained inside a local-host Codex bb turn of the same project.
         if not is_codex_subagent:
             continue
-        if bb_data.get("is_local_host") is False:
+        if not prov_tid or ev_data.get("parent_thread_id") != prov_tid:
+            continue
+        if bb_data.get("is_local_host") is not True:
             continue
         if _engine_family(bb_data.get("engine") or "") != "codex":
             continue

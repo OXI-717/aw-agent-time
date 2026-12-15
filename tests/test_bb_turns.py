@@ -334,7 +334,7 @@ def test_dedup_drops_overlapping_local_session_but_keeps_remote_unrelated():
             },
         },
     ]
-    # Overlapping local Codex subagent matched via raw_project ("mu") → covered
+    # Time and project overlap alone cannot establish the parent session.
     local_subagent = {
         "timestamp": "2026-12-07T11:12:00Z",
         "duration": 80.0,
@@ -346,7 +346,13 @@ def test_dedup_drops_overlapping_local_session_but_keeps_remote_unrelated():
             "source": "session_index",
         },
     }
-    assert tracker_layer25._covered_by_bb_turns(local_subagent, bb_events) is True
+    assert not tracker_layer25._covered_by_bb_turns(local_subagent, bb_events)
+    local_subagent["data"]["parent_thread_id"] = "other-session"
+    assert not tracker_layer25._covered_by_bb_turns(local_subagent, bb_events)
+    local_subagent["data"]["parent_thread_id"] = "uuid-1234"
+    assert tracker_layer25._covered_by_bb_turns(local_subagent, bb_events)
+    remote = dict(bb_events[0], data=dict(bb_events[0]["data"], is_local_host=False))
+    assert not tracker_layer25._covered_by_bb_turns(local_subagent, [remote])
 
     # Concurrent standalone local Claude session overlapping short Codex bb turn → NOT covered
     concurrent_claude = {
@@ -386,6 +392,7 @@ def test_dedup_drops_overlapping_local_session_but_keeps_remote_unrelated():
             "project": "mu",
             "engine": "codex",
             "task_id": "rollout-overflow",
+            "parent_thread_id": "uuid-1234",
             "result": "subagent",
             "source": "session_index",
         },
@@ -562,3 +569,25 @@ def test_local_only_config_can_close_without_bb(monkeypatch, tmp_path):
     local = dict(timestamp='2026-12-07T10:00:00Z', duration=60, data={})
     monkeypatch.setattr(tracker_layer25, 'events_from_session_index', lambda *a: [local])
     assert tracker_layer25.collect_for_day(DAY) == [local]
+
+
+def test_subagent_parent_from_indexed_session_metadata(tmp_path, monkeypatch):
+    import json
+
+    db = tmp_path / "index.sqlite"
+    monkeypatch.setattr(tracker_layer25, "INDEX_DB_PATH", db)
+    path = tmp_path / "rollout-child.jsonl"
+    with sqlite3.connect(db) as con:
+        con.execute("CREATE TABLE jsonl_files(path, engine, cwd_hint, session_source, autonomous)")
+        con.execute("CREATE TABLE jsonl_spans(path, start_ts, end_ts)")
+        con.execute("INSERT INTO jsonl_files VALUES (?, 'codex', '/work/demo', 'subagent', 1)", (str(path),))
+        con.execute("INSERT INTO jsonl_spans VALUES (?, ?, ?)", (str(path), DAY.timestamp(), DAY.timestamp() + 90))
+
+    def event():
+        return tracker_layer25.events_from_session_index(DAY, DAY.replace(hour=1), [])[0]["data"]
+
+    assert not event().get("parent_thread_id")
+    for payload in ({"parent_thread_id": "parent"},
+                    {"source": {"subagent": {"thread_spawn": {"parent_thread_id": "parent"}}}}):
+        path.write_text(json.dumps({"type": "session_meta", "payload": payload}) + "\n")
+        assert event()["parent_thread_id"] == "parent"

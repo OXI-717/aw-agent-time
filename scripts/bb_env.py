@@ -125,6 +125,10 @@ def bb_command(*args: str) -> tuple[list[str], dict]:
         if _works(cli, env):
             _save(cli, cached["server_url"], cached.get("node_dir"), pid)
             return [cli, *args], env
+    # A local installation may have a working default server and no host daemon.
+    default_env = _env(cli, None, None)
+    if _works(cli, default_env):
+        return [cli, *args], default_env
     url, node_dir = _discover(cli)
     if url is None:
         raise RuntimeError("bb server unreachable: no local daemon proxy answers "

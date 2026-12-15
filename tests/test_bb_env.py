@@ -19,7 +19,7 @@ def test_outside_thread_discovers_proxy_and_caches(monkeypatch, tmp_path):
     monkeypatch.setattr(bb_env, "_daemon_pid", lambda: 7)
     monkeypatch.setattr(bb_env, "_daemon_node_dir", lambda pid: "/n/bin")
     monkeypatch.setattr(bb_env, "_loopback_ports", lambda pid: [38888, 40000, 51221])
-    monkeypatch.setattr(bb_env, "_works", lambda cli, env: env["BB_SERVER_URL"].endswith(":51221"))
+    monkeypatch.setattr(bb_env, "_works", lambda cli, env: env.get("BB_SERVER_URL", "").endswith(":51221"))
     _argv, env = bb_env.bb_command("thread", "list")
     assert env["BB_SERVER_URL"] == "http://127.0.0.1:51221"
     assert env["PATH"].startswith("/n/bin:")
@@ -36,7 +36,7 @@ def test_stale_cache_is_rediscovered(monkeypatch, tmp_path):
     monkeypatch.setattr(bb_env, "_daemon_pid", lambda: 7)
     monkeypatch.setattr(bb_env, "_daemon_node_dir", lambda pid: None)
     monkeypatch.setattr(bb_env, "_loopback_ports", lambda pid: [2])
-    monkeypatch.setattr(bb_env, "_works", lambda cli, env: env["BB_SERVER_URL"].endswith(":2"))
+    monkeypatch.setattr(bb_env, "_works", lambda cli, env: env.get("BB_SERVER_URL", "").endswith(":2"))
     _argv, env = bb_env.bb_command("x")
     assert env["BB_SERVER_URL"] == "http://127.0.0.1:2"
 
@@ -63,7 +63,7 @@ def test_daemon_restart_invalidates_fresh_cache(monkeypatch, tmp_path):
     monkeypatch.setattr(bb_env, "_daemon_pid", lambda: 7)
     monkeypatch.setattr(bb_env, "_daemon_node_dir", lambda pid: None)
     monkeypatch.setattr(bb_env, "_loopback_ports", lambda pid: [2])
-    monkeypatch.setattr(bb_env, "_works", lambda cli, env: env["BB_SERVER_URL"].endswith(":2"))
+    monkeypatch.setattr(bb_env, "_works", lambda cli, env: env.get("BB_SERVER_URL", "").endswith(":2"))
     _argv, env = bb_env.bb_command("x")
     assert env["BB_SERVER_URL"] == "http://127.0.0.1:2"
     assert json.loads(cache.read_text())["pid"] == 7
@@ -79,3 +79,15 @@ def test_successful_recheck_refreshes_timestamp(monkeypatch, tmp_path):
     monkeypatch.setattr(bb_env, "_works", lambda cli, env: True)
     bb_env.bb_command("x")
     assert json.loads(cache.read_text())["checked_at"] > 0
+
+
+def test_local_server_without_daemon(monkeypatch, tmp_path):
+    monkeypatch.delenv("BB_SERVER_URL", raising=False)
+    monkeypatch.setattr(bb_env, "CACHE", tmp_path / "c.json")
+    monkeypatch.setattr(bb_env, "bb_cli", lambda: "/x/bb")
+    monkeypatch.setattr(bb_env, "_daemon_pid", lambda: None)
+    monkeypatch.setattr(bb_env, "_works", lambda cli, env: "BB_SERVER_URL" not in env)
+    argv, env = bb_env.bb_command("thread", "list")
+    assert argv == ["/x/bb", "thread", "list"]
+    assert "BB_SERVER_URL" not in env
+    assert not bb_env.CACHE.exists()

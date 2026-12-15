@@ -182,3 +182,25 @@ def test_replace_propagates_aw_write_failure(monkeypatch):
     monkeypatch.setattr(lib_aw, '_request', unavailable)
     with pytest.raises(URLError):
         lib_aw.replace_events_for_day('demo', _t(0), [{'duration': 60}])
+
+
+def test_unreadable_recording_keeps_stored_day(monkeypatch, tmp_path):
+    import dataclasses
+    import pytest
+    from pathlib import Path
+
+    recording = tmp_path / "2026-10-13-13-04-Sync.md"
+    recording.touch()
+    monkeypatch.setattr(tm, "TRACKER_CONFIG", dataclasses.replace(
+        tm.TRACKER_CONFIG, meeting_krisp_dirs=[tmp_path], meeting_calendar_profiles=[]))
+    original = Path.open
+
+    def read_error(path, *args, **kwargs):
+        if path == recording:
+            raise OSError("read failed")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", read_error)
+    monkeypatch.setattr(tm, "call_app_focus", lambda *args: [])
+    monkeypatch.setattr(tm, "ensure_bucket", lambda *args: pytest.fail("must not write"))
+    assert tm.run_for_day(_t(0), dry_run=False) == 1

@@ -54,8 +54,8 @@ def _krisp_duration(path: Path) -> timedelta | None:
                 if m:
                     a, b, c = m.groups()
                     last = (int(a), int(b), int(c)) if c else (0, int(a), int(b))
-    except OSError:
-        return None
+    except OSError as exc:
+        raise CalendarUnavailable("cannot read Krisp recording") from exc
     return timedelta(hours=last[0], minutes=last[1], seconds=last[2]) if last else None
 
 
@@ -65,12 +65,19 @@ def krisp_calls(start: datetime, end: datetime) -> list[dict]:
         if not root.is_dir():
             # Dropbox not mounted/synced: a partial read must not replace a stored day.
             raise CalendarUnavailable(f"krisp dir unavailable: {root}")
-        for path in root.glob("*.md"):
+        try:
+            recordings = [p for p in root.iterdir() if p.suffix == ".md"]
+        except OSError as exc:
+            raise CalendarUnavailable("cannot list Krisp recordings") from exc
+        for path in recordings:
             m = KRISP_NAME.match(path.name)
             if not m:
                 continue
             y, mo, d, h, mi, title = m.groups()
             a = datetime(int(y), int(mo), int(d), int(h), int(mi)).astimezone()  # local time
+            # The timestamp format can represent at most 99:59:59.
+            if a >= end or a + timedelta(hours=100) <= start:
+                continue
             dur = _krisp_duration(path)
             if dur is None or dur < MIN_CALL:
                 continue
